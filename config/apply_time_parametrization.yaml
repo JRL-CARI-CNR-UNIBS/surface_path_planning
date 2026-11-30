@@ -1,0 +1,14 @@
+# ROS parameters of the time parametrization server (package time_parametrization).
+# Each path of the compute_joint_trajectory action is retimed here with MoveIt TOTG.
+apply_time_parametrization:
+  ros__parameters:
+    action_name: apply_time_parametrization  # i.e. /apply_time_parametrization
+    robot_description_param: robot_description
+    default_group_name: ur_robot             # MoveIt planning group (same as compute_joint_path)
+
+    # One entry per planning group (YAML sequence passed as a string).
+    group_configs_yaml: |
+      - group_name: "ur_robot"
+        resample_dt: 0.01          # [s] sampling time of the output trajectory
+        path_tolerance: 0.001      # [rad] blending tolerance of TOTG
+        min_angle_change: 0.001    # [rad] closer points are merged

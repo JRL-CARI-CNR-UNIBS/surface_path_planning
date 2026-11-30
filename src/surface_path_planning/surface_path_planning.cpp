@@ -1,7 +1,7 @@
 #include "surface_path_planning/surface_path_planning.hpp"
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
 #include <fstream>
+#include <map>
 
 namespace surface_path_planning {
 
@@ -33,20 +33,152 @@ bool SurfacePlannerNode::executePlanning(const std::string& robot_desc_string)
 
 
   // Read start/goal states from parameters and bootstrap tree endpoints.
-  graph::core::get_param(logger_, param_ns2_, "start_configuration", start_conf_);
-  graph::core::get_param(logger_, param_ns2_, "goal_configuration_1", goal_conf_);
+  graph::core::get_param(logger_, params_, "start_configuration", start_conf_);
+  graph::core::get_param(logger_, params_, "goal_configuration_1", goal_conf_1);
+  // Aggiunta per modifica
+  graph::core::get_param(logger_, params_, "goal_configuration_2", goal_conf_2);
 
   graph::core::PathPtr solution1;
+  goal_conf_ = goal_conf_1;
   if (!executeRrtLoop(solution1)) {
     RCLCPP_ERROR(this->get_logger(), "Failed to execute RRT loop");
     return false;
   }
+
+  // Aggiunta per modifica
+  graph::core::PathPtr solution2;
+  // usa goal_configuration_2
+  goal_conf_ = goal_conf_2;
+
+  // Per far sì che start configuration sia corretta
+  graph::core::get_param(logger_, params_, "start_configuration", start_conf_);
+
+  if (!executeRrtLoop(solution2)) {
+    RCLCPP_ERROR(this->get_logger(), "Failed to execute RRT loop");
+    return false;
+  }
+
   RCLCPP_INFO_STREAM(this->get_logger(), "RRT loop done.");
   display_->displayPathAndWaypoints(solution1, "path1_display",{1,0,0,1.0});
-  display_->displayTree(tree_, "graph_display", {0.0, 0.0, 1.0, 0.15});
+  display_->displayTree(tree_, "graph1_display", {0.0, 0.0, 1.0, 0.15});
 
+  // Aggiunta per modifica
+  display_->displayPathAndWaypoints(solution2, "path2_display",{0,1,0,1.0});
+  display_->displayTree(tree_, "graph2_display", {0.0, 1.0, 0.0, 0.15});
 
-  //display_->displayPathAndWaypoints(solution2, "path2_display",{0,1,0,1.0});
+  return true;
+}
+
+bool SurfacePlannerNode::executePlanningCartesian(const std::string& robot_desc_string)
+{
+  // High-level pipeline:
+  // 1) Read all runtime parameters and logger configuration.
+  // 2) Build and synchronize the planning scene from move_group.
+  // 3) Instantiate checker/sampler/metrics/IK plugins.
+  // 4) Run the RRT loop until a valid path is found.
+
+  RCLCPP_INFO_STREAM(this->get_logger(), "executePlanningCartesian started");
+
+  // Faccio il reset dell'albero
+  //display_->resetTree();
+  //RCLCPP_INFO_STREAM(this->get_logger(), "Reset the tree: done");
+
+  loadParameters();
+  if (!initPlanningScene()) {
+    RCLCPP_ERROR(this->get_logger(), "Failed to initialize");
+    return false;
+  }
+  RCLCPP_INFO_STREAM(this->get_logger(), "Planning scene Ok");
+
+  if (!initPlugins(robot_desc_string)) {
+    RCLCPP_ERROR(this->get_logger(), "Failed to initialize plugins");
+    return false;
+  }
+  RCLCPP_INFO_STREAM(this->get_logger(), "initPlugins Ok");
+
+  // Read start/goal states from parameters and bootstrap tree endpoints.
+  graph::core::get_param(logger_, params_, "start_configuration", start_conf_);
+  graph::core::get_param(logger_, params_, "goal_pose.position", goal_position_);
+  graph::core::get_param(logger_, params_, "goal_pose.orientation", goal_orientation_);
+  // define pose (aka transformation, rototraslation)
+  Eigen::Affine3d T_b_flange = Eigen::Affine3d::Identity();
+
+  Eigen::Quaterniond q(goal_orientation_(3), goal_orientation_(0), goal_orientation_(1), goal_orientation_(2));
+  T_b_flange.linear() = q.toRotationMatrix(); // IMPORTANT: linear is the rotation part
+
+  T_b_flange.translation() = goal_position_;
+
+  ik_solver::Configurations seeds = {start_conf_};
+  ik_solver::Solutions ik_solutions =ik_solver_->getIk(T_b_flange, seeds);
+  // ik_solver::Solutions contains: list of solutions,
+  // translation residues (error between the desired pose and the solutions one),
+  // orientation residues (error between the desired pose and the solutions one),
+
+  RCLCPP_INFO_STREAM(this->get_logger(), "getIk done");
+  if (ik_solutions.configurations().empty()) {
+    RCLCPP_ERROR(this->get_logger(), "Failed to find inverse kinematics solution");
+    return false;
+  }
+  
+  // Ordini le soluzioni, da quella meno distante a quella più distante con una struttura di tipo chiave-valore
+  // La chiave è la distanza, il valore è la soluzione della cinematica inversa
+  std::map<double,ik_solver::Configuration> ordered_solutions;
+  for (const ik_solver::Configuration& ik_solution: ik_solutions.configurations())
+  {
+    double distance = -(ik_solution- start_conf_).norm();
+    std::pair<double,ik_solver::Configuration> p(distance,ik_solution);
+    ordered_solutions.insert(p);
+  }
+  RCLCPP_INFO_STREAM(this->get_logger(), "Found  IK solutions: " << ordered_solutions.size());
+
+  
+  int idx_solution = 0;
+  int total_solutions = ordered_solutions.size();
+  int solution_failed = 0;
+  for (const std::pair<double,ik_solver::Configuration> p: ordered_solutions)
+  {
+
+    if (idx_solution > (6+solution_failed)) {
+      RCLCPP_ERROR(this->get_logger(), "Reached the maximum number of solutions");
+      break;
+    }
+
+    double dist = p.first;
+    ik_solver::Configuration ik_solution = p.second;
+    RCLCPP_INFO_STREAM(this->get_logger(), "Found IK solution nr " << idx_solution << " of " << total_solutions <<
+      " -> " << ik_solution.transpose());
+    goal_conf_ = ik_solution;
+
+    graph::core::PathPtr path_solution;
+    if (!executeRrtLoop(path_solution)) {
+      RCLCPP_ERROR(this->get_logger(), "Failed to execute RRT loop");
+      solution_failed++;
+      return false;
+    }
+    RCLCPP_INFO_STREAM(this->get_logger(), "RRT loop done.");
+    display_->displayPathAndWaypoints(path_solution, "path" + std::to_string(idx_solution) + "_display", {1,0,0,1.0});
+    display_->displayTree(tree_, 24,  "graph_display", {0.0, 0.0, 1.0, 0.15});
+    idx_solution++;
+  }
+
+  /*
+  idx_solution = 0;
+  for (const ik_solver::Configuration& ik_solution: ik_solutions.configurations())
+  {
+    RCLCPP_INFO_STREAM(this->get_logger(), "Found IK solution " << idx_solution << ": " << ik_solution.transpose());
+    goal_conf_ = ik_solution;
+
+    graph::core::PathPtr path_solution;
+    if (!executeRrtLoop(path_solution)) {
+      RCLCPP_ERROR(this->get_logger(), "Failed to execute RRT loop");
+      return false;
+    }
+    RCLCPP_INFO_STREAM(this->get_logger(), "RRT loop done.");
+    display_->displayPathAndWaypoints(path_solution, "path" + std::to_string(idx_solution) + "_display", {1,0,0,1.0});
+    display_->displayTree(tree_, "graph_display", {0.0, 0.0, 1.0, 0.15});
+    idx_solution++;
+  }
+  */
 
   return true;
 }
@@ -58,15 +190,13 @@ void SurfacePlannerNode::loadParameters()
   this->declare_parameter("use_sharework", false);
   use_sharework_ = this->get_parameter("use_sharework").as_bool();
 
-  // Resolve package share path and bootstrap the logger from YAML config.
-  std::string package_path = ament_index_cpp::get_package_share_directory(package_name_);
-  std::string logger_file = package_path + "/config/logger_param.yaml";
-  logger_ = std::make_shared<cnr_logger::TraceLogger>("test_solver", logger_file);
+  // graph_core messages go to the child logger "test_solver.graph_core".
+  logger_ = std::make_shared<RclcppGraphLogger>(this->get_logger().get_child("graph_core"));
 
-  // Build parameter namespace used by graph_core helpers, then fetch the
-  // MoveIt planning group name that identifies the active joint model group.
-  param_ns2_ = "/" + package_name_ + "/test_solver";
-  graph::core::get_param(logger_, param_ns2_, "group_name", group_name_);
+  // graph_core and plugin parameters: node parameters under "test_solver." (config/test_solver.yaml).
+  // Then fetch the MoveIt planning group name that identifies the active joint model group.
+  params_ = graphParamsFromNode(shared_from_this(), "test_solver");
+  graph::core::get_param(logger_, params_, "group_name", group_name_);
   RCLCPP_INFO(this->get_logger(), "Planning group name: %s", group_name_.c_str());
 }
 
@@ -137,7 +267,7 @@ bool SurfacePlannerNode::initPlugins(const std::string& robot_desc_string)
   // Dynamically load all plugin libraries listed in parameters. This keeps the
   // planner extensible without hard-linking every implementation.
   std::vector<std::string> libraries;
-  graph::core::get_param(logger_, param_ns2_, "libraries", libraries);
+  graph::core::get_param(logger_, params_, "libraries", libraries);
   for (const auto& lib : libraries) loader_.loadLibrary(lib);
 
 
@@ -152,9 +282,11 @@ bool SurfacePlannerNode::initPlugins(const std::string& robot_desc_string)
   auto listener = std::make_shared<tf2_ros::TransformListener>(*tf_buffer);
   ik_solver_->setBuffer(tf_buffer);
 
-  std::string param_what;
-  cnr::param::set("/ur_ik_solver/robot_description", robot_desc_string, param_what);
-  if (!ik_solver_->config("/ur_ik_solver")) return false;
+  // ik_solver parameters: node parameters under "ur_ik_solver." (config/ik_params.yaml)
+  ik_solver::ParamMap ik_params = ik_solver::paramsFromNode(shared_from_this(), "ur_ik_solver");
+  ik_params["robot_description"] = robot_desc_string;
+  ik_solver_->setLogger(std::make_shared<ik_solver::RclcppLogger>(this->get_logger().get_child("ik_solver")));
+  if (!ik_solver_->config(ik_params)) return false;
 
 
 
@@ -171,11 +303,11 @@ bool SurfacePlannerNode::executeRrtLoop(graph::core::PathPtr& solution)
   // - goal_bias: probability of sampling the exact goal configuration
   // - max_distance: expansion/connectivity threshold for tree extension
   double goal_bias;
-  graph::core::get_param(logger_, param_ns2_, "goal_bias", goal_bias);
+  graph::core::get_param(logger_, params_, "goal_bias", goal_bias);
   double max_distance;
-  graph::core::get_param(logger_, param_ns2_, "max_distance", max_distance);
+  graph::core::get_param(logger_, params_, "max_distance", max_distance);
   bool use_kdtree;
-  graph::core::get_param(logger_, param_ns2_, "use_kdtree", use_kdtree);
+  graph::core::get_param(logger_, params_, "use_kdtree", use_kdtree);
 
 
 
@@ -183,11 +315,11 @@ bool SurfacePlannerNode::executeRrtLoop(graph::core::PathPtr& solution)
   // Isolate implementation complexity using our Factory class
   utils::PlannerComponentsFactory factory(loader_, shared_from_this(), logger_);
   // collisioni
-  checker_ = factory.createCollisionChecker(param_ns2_, planning_scene_);
+  checker_ = factory.createCollisionChecker(params_, planning_scene_);
   // genera punti random
-  sampler_ = factory.createSampler(param_ns2_, start_conf_, goal_conf_, lb_, ub_);
+  sampler_ = factory.createSampler(params_, start_conf_, goal_conf_, lb_, ub_);
   // misura la distanza
-  metrics_ = factory.createMetrics(param_ns2_);
+  metrics_ = factory.createMetrics(params_);
 
   // Validate that both boundary states are collision-free before starting RRT.
   // Failing early avoids growing a tree from invalid endpoints.
@@ -203,6 +335,8 @@ bool SurfacePlannerNode::executeRrtLoop(graph::core::PathPtr& solution)
 
   // Tree grows from start, using configured metric/collision checker and
   // optional KD-tree acceleration (use_kdtree runtime parameter).
+  start_node->disconnectChildConnections();
+
   tree_ = std::make_shared<graph::core::Tree>(start_node, max_distance, checker_, metrics_, logger_, use_kdtree);
 
   Eigen::VectorXd qrand;
